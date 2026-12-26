@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# Copyright 2026 Rayyan Ansari
+# SPDX-License-Identifier: Apache-2.0
+"""Reopen Claude Code chats that were cut off by a crash or power loss.
+
+Claude keeps ~/.claude/sessions/<pid>.json while a chat is open and removes it on a
+clean exit, so a record whose process is gone is a chat that was interrupted.
+Timestamps are never used: a dead battery can reset the clock.
+This format is internal to Claude Code and may change; unknown records are skipped.
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import uuid
+from pathlib import Path
+
+HOME = Path.home()
+CLAUDE = HOME / ".claude"
+ARGS_FILE = HOME / ".config/claude-restore/args"
+STATE_FILE = HOME / ".local/state/claude-restore/handled.json"
+# Runs in the user's interactive shell (so PATH is set up), then leaves a normal prompt.
+# The inner sh always exits 0: a shell whose command dies from Ctrl+C would quit as well.
+IN_TERMINAL = """/bin/sh -c 'trap : INT; claude --resume "$@"; exit 0' sh "$@"; exec "$0" -i"""
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def load_records():
+    records = []
+    for path in sorted((CLAUDE / "sessions").glob("*.json")):
+        rec = read_json(path)
+        try:
+            uuid.UUID(rec["sessionId"])
+            if rec["kind"] == "interactive" and isinstance(rec["cwd"], str):
+                rec["key"] = [int(rec["pid"]), int(rec["procStart"]), rec["sessionId"], rec["startedAt"]]
+                records.append(rec)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return records
+
+
+def is_running(rec):
+    """Same pid and same kernel start time, so a reused pid does not count."""
+    pid, start = rec["key"][:2]
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return int(stat.rpartition(")")[2].split()[19]) == start
+
+
+def interrupted(records, handled):
+    seen = {r["sessionId"] for r in records if is_running(r)}
+    for rec in records:
+        sid = rec["sessionId"]
+        if sid in seen or rec["key"] in handled:
+            continue
+        if not Path(rec["cwd"]).is_dir() or not any((CLAUDE / "projects").glob(f"*/{sid}.jsonl")):
+            continue
+        seen.add(sid)
+        yield rec
+
+
+def open_terminal(rec, extra):
+    shell = os.environ.get("SHELL", "/bin/sh")
+    cmd = ["kgx", f"--working-directory={rec['cwd']}", "--",
+           shell, "-ic", IN_TERMINAL, shell, rec["sessionId"], *extra]
+    try:
+        # The first Console process stays alive as long as its windows do.
+        return subprocess.Popen(cmd, start_new_session=True).wait(timeout=2) == 0
+    except subprocess.TimeoutExpired:
+        return True
+    except OSError:
+        return False
+
+
+def save_handled(keys):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        json.dump(keys, f)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(STATE_FILE)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dry-run", action="store_true", help="list chats without opening them")
+    dry_run = parser.parse_args().dry_run
+
+    records = load_records()
+    handled = read_json(STATE_FILE)
+    handled = handled if isinstance(handled, list) else []
+    try:
+        extra = shlex.split(ARGS_FILE.read_text())
+    except (OSError, ValueError):
+        extra = []
+
+    for rec in list(interrupted(records, handled)):
+        print(f"{rec['sessionId']}  {rec['cwd']}")
+        if not dry_run and open_terminal(rec, extra):
+            handled.append(rec["key"])
+            # Forget records Claude has already cleaned up, so this never grows.
+            save_handled([r["key"] for r in records if r["key"] in handled])
+
+
+if __name__ == "__main__":
+    main()
